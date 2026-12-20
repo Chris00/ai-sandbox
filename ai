@@ -159,9 +159,48 @@ class Exit(SystemExit):
 # --- Configuration ------------------------------------------------------
 
 
+@dataclasses.dataclass
+class Config:
+    AIHOME: str
+    PROJECTS: str
+    AI_SSH_KEY: str
+    BWRAP: str
+    PYTHON: str
+    NFT_RULES: str
+    LOCKDIR: str
+    AI_LOG: str
+    AI_ETC: str
+    FORBID_WORK: list
+    PRIVATE: list
+    READONLY: list
+    PRIVATE_IF: dict
+    HOME_TRIGGERS: list
+    HOME_IGNORE: list
+    HOME_GROUPS: list
+    AI_SSH_HOSTS: list
+    AI_ENV: list
+    AI_PROJECT_ENV: list
+    AGENT_EVENTS: dict
+    AI_MEMORY: object
+    AI_SWAP: object
+    AI_CPUS: object
+    AI_TASKS: object
+    # Where it was read from.
+    files: tuple = ()
+
+    def __post_init__(self):
+        # Entries the agent creates during the session can't be protected:
+        # the check at exit reports new and changed ones (and new repos).
+        self.TRIGGERS = [".git", *self.PRIVATE, *self.READONLY]
+        self.trigger_expr = name_tests(self.TRIGGERS)
+        self.home_triggers = home_patterns(self.HOME_TRIGGERS)
+        self.home_ignore = home_patterns(self.HOME_IGNORE)
+        self.home_groups = [re.compile(fnmatch.translate(p)) for p in self.HOME_GROUPS]
+
+
 def default_settings(home):
-    """The settings, by name, before your configuration changes them."""
-    return dict(
+    """The settings before your configuration changes them."""
+    return Config(
         # The directories below, with the rest of $HOME/AI, are protected.
         AIHOME=f"{home}/AI/home",
         # One directory per project, named after the project's path.  It holds:
@@ -335,45 +374,6 @@ table inet ai {
     )
 
 
-@dataclasses.dataclass
-class Config:
-    AIHOME: str
-    PROJECTS: str
-    AI_SSH_KEY: str
-    BWRAP: str
-    PYTHON: str
-    NFT_RULES: str
-    LOCKDIR: str
-    AI_LOG: str
-    AI_ETC: str
-    FORBID_WORK: list
-    PRIVATE: list
-    READONLY: list
-    PRIVATE_IF: dict
-    HOME_TRIGGERS: list
-    HOME_IGNORE: list
-    HOME_GROUPS: list
-    AI_SSH_HOSTS: list
-    AI_ENV: list
-    AI_PROJECT_ENV: list
-    AGENT_EVENTS: dict
-    AI_MEMORY: object
-    AI_SWAP: object
-    AI_CPUS: object
-    AI_TASKS: object
-    # Where it was read from.
-    files: tuple
-
-    def __post_init__(self):
-        # Entries the agent creates during the session can't be protected:
-        # the check at exit reports new and changed ones (and new repos).
-        self.TRIGGERS = [".git", *self.PRIVATE, *self.READONLY]
-        self.trigger_expr = name_tests(self.TRIGGERS)
-        self.home_triggers = home_patterns(self.HOME_TRIGGERS)
-        self.home_ignore = home_patterns(self.HOME_IGNORE)
-        self.home_groups = [re.compile(fnmatch.translate(p)) for p in self.HOME_GROUPS]
-
-
 def home_patterns(patterns):
     """A regex for the paths that match one of `patterns` or are in one:
     "*" also matches "/"."""
@@ -417,7 +417,10 @@ def load_config(home):
     after the defaults are set, which it can change (with "+=" to add to
     a list).  It also has HOME."""
     path, old = f"{home}/AI/config.py", f"{home}/AI/config"
-    settings = default_settings(home)
+    defaults = default_settings(home)
+    # By name, for your configuration, which sees them as variables.
+    settings = {field.name: getattr(defaults, field.name)
+                for field in dataclasses.fields(Config) if field.name != "files"}
     if os.path.lexists(path):
         # It runs with your rights: refuse it if someone else could have
         # changed it.
@@ -460,7 +463,7 @@ def load_config(home):
         if not re.match(r"[A-Za-z_][A-Za-z0-9_]*=", e) or "\0" in e:
             die('AI_ENV and AI_PROJECT_ENV take NAME=value entries, not '
                 f'"{e.partition("=")[0]}...".')
-    return Config(**settings, files=(path, old))
+    return dataclasses.replace(defaults, **settings, files=(path, old))
 
 
 def resource_limits(cfg):
