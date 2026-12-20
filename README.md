@@ -1,39 +1,42 @@
+[![Tests](https://github.com/Chris00/ai-sandbox/actions/workflows/tests.yml/badge.svg)](https://github.com/Chris00/ai-sandbox/actions/workflows/tests.yml)
 
 # ai-sandbox
 
-`ai` runs an AI coding agent (or any untrusted tool) in a
-[bubblewrap](https://github.com/containers/bubblewrap) sandbox on Linux.
-The agent gets a working directory, a home of its own for each project,
-and can reach the internet. It can't touch the rest of your files, your Git
-history, your local network, your SSH keys or the services running on
-your machine.
+The `ai` script protects your machine and its local network from the
+risks of running AI agents (or any untrusted code) on your machine.
+This is important because the most important risk identified by the
+_Open Worldwide Application Security Project_ (OWASP) in his [2026
+report](https://genai.owasp.org/resource/owasp-genai-llm-top-10-2026/)
+is _prompt injection_.  This means that the documents (a file, a web
+page,...) an AI agent reads can steer it in a direction the agent
+operator did not intend to.  Despite efforts, this [can't be reliably
+prevented in the agent itself](https://arxiv.org/abs/2605.17634).  An
+additional concern, ranked third in the OWASP report, is that of
+_excessive agency_ by which damaging actions are performed by the
+agent (regardless of their cause).  Instead of relying on the agent
+behaving, `ai` creates a sandbox with the following protections:
 
-AI agents can be manipulated by text they read: a file, a web page or
-an issue can carry instructions the agent then follows.  Such *prompt
-injection* is the first risk of the [OWASP Top 10 for LLM Applications
-2026](https://genai.owasp.org/download/56857/?tmstv=1785822482)
-(LLM01:2026; see the [OWASP
-page](https://genai.owasp.org/resource/owasp-genai-llm-top-10-2026/)),
-and it [can't be reliably prevented in the agent
-itself](https://arxiv.org/abs/2605.17634).  An additional concern is
-*Excessive Agency* (LLM03:2026), which [rose from sixth to
-third](https://cloudsecurityalliance.org/blog/2026/10/21/the-owasp-top-10-for-llm-applications-2026-what-changed-and-why-it-matters)
-in this edition of the list.  Instead of relying on the agent
-behaving, `ai` protects you in two ways:
+- your Git history and the rest of your system cannot be touched;
+- prompt injections cannot contaminate other projects as the changes
+  to `$HOME` (e.g. the agent configuration files, `.bashrc`,...) are
+  kept separate for each project (see [The agent's
+  home](#the-agents-home)).  Moreover, at exit, `ai` reports the
+  changes that could act again in future runs of the same project;
+- the local network is inaccessible inside the sandbox;
+- only a special SSH key is available inside the sandbox (when using
+  `--ssh`) and the hosts it allows connecting to may be limited.
 
-- it makes sure your history and the rest of your system stay out of
-  its reach;
-- it keeps an injection from spreading to your other projects.  An
-  injected instruction tries to last: written into the agent's memory,
-  its instructions, its settings or a shell profile, it would act
-  again in every later session, on any project.  So in each project,
-  the agent's home is an overlay: what the agent writes there stays in
-  that project.  At exit, `ai` reports the changes that could act
-  again; you review them and choose which ones all projects get
-  (`ai --promote`).
+  ⚠ **TODO**: wouldn't it be better in the shared home?  That way also
+  several SSH keys may be used.  Not sure about the ssh agent
+  protection though.
 
-`ai` doesn't stop everything, notably sending data out (see
+A complete list is given in the section "[What it
+protects](#what-it-protects)".  Note that `ai` doesn't protect you
+from everything, notably the second risk mentioned in the OWASP
+report, namely _sensitive information disclosure_ (see
 [Limitations](#limitations)).
+
+## Usage
 
 ```console
 $ cd ~/software/project
@@ -43,7 +46,62 @@ $ ai                            # no work dir, e.g. to install tools
 ```
 
 No root access is needed: everything relies on unprivileged user
-namespaces.
+namespace.  It is [possible to have desktop
+notifications](#notifications-from-the-agent) when the agent finishes
+a task or asks questions.
+
+```
+ai [-w|--work [--ro PATTERN...]...] [--ssh] [-- COMMAND [ARG...]]
+ai --status
+ai --promote PATH...
+ai --reset | --forget [DIR] | --list
+```
+
+- `-w`, `--work`: make the current directory the work directory: it is
+  mounted read-write in the sandbox, which starts there.  If the
+  current directory is in your home, it is mounted at `/work/`
+  followed by its path relative to your home (`~/software/project` at
+  `/work/software/project`). Any other directory, meant for temporary
+  experiments, is mounted at `/work-tmp/` followed by its full path
+  (`/tmp/test` at `/work-tmp/tmp/test`). Each project thus has its own
+  path, so tools that keep data per directory, such as an agent's
+  history or memory, keep the projects apart.
+
+  Without `-w`, the sandbox starts in the agent's home and none of
+  your files are mounted, and changes to its home are seen by all
+  projects.
+- `--ro PATTERN...`, `--read-only PATTERN...`: make what matches the
+  patterns read-only in the sandbox (see
+  [Read-only files](#read-only-files)). Needs `-w`.
+- `--ssh`: give the sandbox an SSH agent holding only the agent's key.
+- `--status`: show what `ai` keeps for the project containing the
+  current directory (see [Status](#status)).
+- `--promote PATH...`: make the project's version of files of the
+  agent's home the base version, for every project (see
+  [Promoting a change](#promoting-a-change)).
+- `--reset`, `--forget [DIR]`: delete the project's changes to the
+  agent's home, or everything `ai` keeps for the project (see
+  [Starting afresh](#starting-afresh)).
+- `--list`: list the projects (see [Listing the projects](#listing-the-projects)).
+- `-h`, `--help`: show a summary of the options and the resource limits.
+- `-- COMMAND [ARG...]`: run `COMMAND` instead of an interactive shell.
+  Everything after `--` is passed to it unchanged, options included:
+  `ai -w -- ls -l`.
+
+For safety, `ai` refuses as work directories `/`, your whole home
+directory, and the hidden directories of your home with what they
+contain. It also refuses any directory that is, contains or is inside
+one of its own files (`~/AI`, the agent's SSH key, wherever your
+configuration puts them) or a directory of `FORBID_WORK` (`~/Personal`
+by default; see [Configuration](#configuration)). Only one session at
+a time may use a given directory.
+
+`ai` keeps what it needs for each work directory, or *project*, in a
+directory of its own (see [Files](#files)).  Projects can't overlap:
+once `~/software/proj` is a project, `ai` refuses to start in
+`~/software/proj/sub` or in `~/software`, since a repository in both
+would get two clones.  Work in the existing project, or forget it to
+start afresh (see [Starting afresh](#starting-afresh)).
 
 
 ## What it protects
@@ -190,61 +248,6 @@ on inotify watches; `ai` then says so. Raise it with, for example,
    normal session so that they are in your `~/.ssh/known_hosts`.
 
 
-## Usage
-
-```
-ai [-w|--work [--ro PATTERN...]...] [--ssh] [-- COMMAND [ARG...]]
-ai --status
-ai --promote PATH...
-ai --reset | --forget [DIR] | --list
-```
-
-- `-w`, `--work`: make the current directory the work directory: it is
-  mounted read-write in the sandbox, which starts there.  If the
-  current directory is in your home, it is mounted at `/work/`
-  followed by its path relative to your home (`~/software/project` at
-  `/work/software/project`). Any other directory, meant for temporary
-  experiments, is mounted at `/work-tmp/` followed by its full path
-  (`/tmp/test` at `/work-tmp/tmp/test`). Each project thus has its own
-  path, so tools that keep data per directory, such as an agent's
-  history or memory, keep the projects apart.
-
-  Without `-w`, the sandbox starts in the agent's home and none of
-  your files are mounted, and changes to its home are seen by all
-  projects.
-- `--ro PATTERN...`, `--read-only PATTERN...`: make what matches the
-  patterns read-only in the sandbox (see
-  [Read-only files](#read-only-files)). Needs `-w`.
-- `--ssh`: give the sandbox an SSH agent holding only the agent's key.
-- `--status`: show what `ai` keeps for the project containing the
-  current directory (see [Status](#status)).
-- `--promote PATH...`: make the project's version of files of the
-  agent's home the base version, for every project (see
-  [Promoting a change](#promoting-a-change)).
-- `--reset`, `--forget [DIR]`: delete the project's changes to the
-  agent's home, or everything `ai` keeps for the project (see
-  [Starting afresh](#starting-afresh)).
-- `--list`: list the projects (see [Listing the projects](#listing-the-projects)).
-- `-h`, `--help`: show a summary of the options and the resource limits.
-- `-- COMMAND [ARG...]`: run `COMMAND` instead of an interactive shell.
-  Everything after `--` is passed to it unchanged, options included:
-  `ai -w -- ls -l`.
-
-For safety, `ai` refuses as work directories `/`, your whole home
-directory, and the hidden directories of your home with what they
-contain. It also refuses any directory that is, contains or is inside
-one of its own files (`~/AI`, the agent's SSH key, wherever your
-configuration puts them) or a directory of `FORBID_WORK` (`~/Personal`
-by default; see [Configuration](#configuration)). Only one session at
-a time may use a given directory.
-
-`ai` keeps what it needs for each work directory, or *project*, in a
-directory of its own (see [Files](#files)).  Projects can't overlap:
-once `~/software/proj` is a project, `ai` refuses to start in
-`~/software/proj/sub` or in `~/software`, since a repository in both
-would get two clones.  Work in the existing project, or forget it to
-start afresh (see [Starting afresh](#starting-afresh)).
-
 ### Starting afresh
 
 Two commands, run in a project's directory or below it, delete what
@@ -339,47 +342,28 @@ home must not change under a running overlay, `ai` refuses to start a
 session without `-w` while project sessions run, and project sessions
 while it runs.
 
-For the same reason, the automatic updates of Claude Code and GitHub
-Copilot CLI are turned off in projects (`DISABLE_AUTOUPDATER=1` and
-`COPILOT_AUTO_UPDATE=false`, in `AI_PROJECT_ENV`, see
-[Configuration](#configuration)): an update there would copy the whole
-new version into that project only. Update in a session without `-w`.
+For the same reason, the automatic updates of the agent should be
+turned off: an update there would copy the whole new version into that
+project only.  This is done for Claude and Copilot; for codex, see 
+[an alias must be set up](docs/conf-codex.md).  Update in a session
+without `-w`.
 
 The base home's files are the same in every session, so they can't
 tell a project session from one without `-w` by themselves. For that,
 `ai` sets `AI_PROJECT`, in project sessions only, to the work
-directory's path in the sandbox (`/work/software/proj`). A shell
-profile can then act in projects only, for settings that an agent only
-reads from its configuration files. Codex, for one, has no environment
-variable to turn off its update prompt, but takes the setting on its
-command line:
-
-```bash
-# ~/AI/home/.bashrc
-if [ -n "$AI_PROJECT" ]; then
-    alias codex='codex -c check_for_update_on_startup=false' --dangerously-bypass-approvals-and-sandbox
-fi
-```
-
-An alias only applies in the interactive shell, not to `ai -w --
-codex`. For that, put a wrapper script named `codex` in a directory of
-the base home placed first in the `PATH` (set in `AI_ENV`).
-
-Likewise, log the agent in from a session without `-w`, so that all
-projects see the credentials. But a login refreshes its credentials
-from time to time, and a refresh during a project session stays in
-that project, which may then need its own login. A long-lived token
-avoids this, since nothing is written back: for Claude Code, generate
-one with `claude setup-token` and give it to every session in
-`AI_ENV`.
+directory's path in the sandbox (`/work/software/proj`).  A shell
+profile can then use this to set up some configuration in projects
+only, see the [codex alias](docs/conf-codex.md) for an example.
 
 At exit, `ai` sums up the changes the session made to the agent's
 home, and marks with `!` those that make code run, or steer the agent,
 in its later sessions: shell profiles, `~/.local/bin`, Git's and SSH's
-configuration, package managers' settings, Claude Code's settings
-(hooks, permissions), its instructions (`CLAUDE.md`, `rules/`, the
-projects' memory) and its program. That list, `HOME_TRIGGERS`, can be extended
-in your [configuration](#configuration). For example:
+configuration, package managers' settings, and [various Claude
+Code](docs/conf-Claude.md), [codex](docs/conf-codex.md) and
+[copilot](docs/conf-copilot.md) files.  The list of the files and
+directories mentioned in this report, `HOME_TRIGGERS`, can be extended
+in your [configuration](#configuration).  Here is an example of such
+report:
 
 ```
 2026-11-01 14:31:30 Session in /home/you/software/proj:
@@ -399,30 +383,27 @@ The summary is shown on the terminal. Only the entries marked `!` go
 to `~/AI/warnings.log`, as warnings. `ai --status` gives the same
 summary of all the project's changes to the agent's home.
 
-In a project, the change is in its `home/`: review it there, and
-delete the file to go back to the base version, or promote it (see
-below). After a session without `-w`, the report covers only the
+In a project, the change is in its `home/` overlay: review it there,
+and delete the file to go back to the base version, or promote it (see
+below).  After a session without `-w`, the report covers only the
 files marked `!`, in the base home, which every project sees.
 
 The summary first shows what matches `HOME_GROUPS`, in its order, then
 the rest, two levels down (`.config/gh/`). A directory is shown as one
 entry, with the number of files changed in it, unless there is only
 one. By default, the list puts first your login (`.credentials.json`,
-which you may want to promote) and Claude Code's settings, then shows
+which you may want to promote) and the AI agent's settings, then shows
 each skill, plugin, marketplace or project's memory as one entry,
 since what an installation puts there belongs together. A file goes
-with the first pattern that matches it or one of its directories, so
-`.claude/skills/synced/*`, listed before `.claude/skills/*`, shows the
-skills synced from claude.ai one by one. `HOME_GROUPS` can be changed
-in your configuration as well.
+with the first pattern that matches it or one of its directories, so,
+for example, `.claude/skills/synced/*`, listed before
+`.claude/skills/*`, shows the skills synced from claude.ai one by
+one. `HOME_GROUPS` can be changed in your configuration as well.
 
 Files that change in about every session are only counted: shell and
 other histories, `~/.cache`, npm's cache, Claude Code's state,
-transcripts, backups and to-do lists… Their list, `HOME_IGNORE`, can be
-extended in your configuration too. Claude Code's `~/.claude.json` is
-among them, although it holds its MCP servers: Claude Code rewrites it
-at every start, so it would always show. A file in both lists is
-marked `!`.
+transcripts, backups and to-do lists… Their list, `HOME_IGNORE`, can
+be extended in your configuration too.
 
 ### Promoting a change
 
@@ -449,71 +430,47 @@ of the base home that would lead the copy out of it, and a directory
 that the project deleted and created again, which replaces the base's
 as a whole: copy what you need from it by hand.
 
-To give the agent an instruction for every project from within one
-("never push", say), have it write the instruction in a file of its
-own in `~/.claude/rules/`, which Claude Code reads in every project,
-rather than in `~/.claude/CLAUDE.md`. The summary at exit shows each
-of these files apart, and promoting one copies it alone: promoting
-`CLAUDE.md` would copy the project's whole version, made from the base
-one as it was when the project first changed it, and so undo what
-changed in the base since. A line of the base `~/.claude/CLAUDE.md`
-can ask the agent to work this way:
-
-```markdown
-To change your instructions for all projects, write a new file in
-~/.claude/rules/, one per subject, and ask me to promote it with
-ai --promote.
-```
-
-*Remark.* A skill is a directory: Claude Code finds the skills in
-`~/.claude/skills/` at startup, so promoting the directory is
-enough. A plugin isn't: Claude Code keeps its files in
-`~/.claude/plugins/cache/`, records the install in
-`~/.claude/plugins/installed_plugins.json` (and its marketplace in
-`known_marketplaces.json` and `marketplaces/`), and enables it in
-`~/.claude/settings.json`. Promoting all of these would also bring the
-project's other changes to the two JSON files, which hold every
-plugin.  Rather install plugins in a session without `-w`, for all
-projects.
-
-
 ### Settings the agent can't change
 
 The agent can change whatever its home holds, in a project at least:
 its instructions and settings there are only as good as its last
-session left them. For what must hold in every session, use `~/AI/etc`:
-each of its entries is mounted read-only at `/etc/NAME` in every
-sandbox, out of the agent's reach. Claude Code reads its managed
-settings and instructions from `/etc/claude-code`, and nothing
-overrides them:
-
-```sh
-mkdir -p ~/AI/etc/claude-code
-cd ~/AI/etc/claude-code
-echo 'Commit on a branch, and never push: I fetch your commits myself.' >CLAUDE.md
-echo '{ "permissions": { "deny": ["Bash(git push *)"] } }' >managed-settings.json
-```
-
-A rule like this one guards against the agent's mistakes; the sandbox
-itself is what stops it (here, `origin` is read-only in the sandbox).
-Changes take effect at the next session.
-
+session left them.  For what must hold in every session, use
+`~/AI/etc`: each of its entries is mounted read-only at `/etc/NAME` in
+every sandbox, out of the agent's reach.  For example
+[`/etc/claude-code`](docs/conf-claude.md#settings-the-agent-cant-change) or
+[`/etc/codex/requirements.toml`](docs/conf-codex.md#settings-the-agent-cant-change).
 
 ## Notifications from the agent
 
-An agent can tell you, with a desktop notification, that it has
-finished or needs you, so you don't have to check its terminal. It
-reports it from one of its hooks, by writing a word such as `stop` or
-`permission_prompt` to the pipe `$AI_NOTIFY`; `ai`, outside the
-sandbox, shows the notification. Only a few known words are accepted,
-and the text is `ai`'s own: the agent can choose the event, never what
-the notification says, and nothing gives it access to your desktop.
-Each kind of notification is shown at most once every 5 seconds.
+`ai` shows a desktop notification (outside the sandbox) when the agent
+in a session reports that it has finished, or needs you.  The agent
+reports it from one of its *hooks*, commands it runs at those moments,
+by writing one word to the pipe `$AI_NOTIFY`:
 
-The hooks go in the base home, for all projects. See
-[docs/notifications.md](docs/notifications.md) for Claude Code, Codex,
+| Word                 | Notification                        |
+|----------------------|-------------------------------------|
+| `stop`               | The agent has finished.             |
+| `permission_prompt`  | The agent asks for your permission. |
+| `idle_prompt`        | The agent is waiting for you.       |
+| `elicitation_dialog` | The agent has a question.           |
+| `input`              | The agent needs your attention.     |
+
+The notification displays the name of the project and the message in
+the "Notification" column.  Thus the agent can choose the event, never
+what the notification says, and nothing gives it access to your
+desktop.  Each kind of notification is shown at most once every 5
+seconds.
+
+The list of words and notifications is given in `AGENT_EVENTS`, at the
+top of the script; your [configuration](../README.md#configuration)
+can change it.
+
+The hooks go in the base home (`~/AI/home`), for all projects.  They
+are among the files the exit report watches (`HOME_TRIGGERS`), since
+hooks run code in every later session.  Writing to
+`${AI_NOTIFY:-/dev/null}` makes a hook harmless outside `ai`.  See
+[docs/](docs/) for configuration examples for Claude Code, Codex,
 GitHub Copilot CLI and Kimi CLI.
-
 
 ## Read-only files
 
@@ -557,9 +514,10 @@ build, but not change your files.
 
 For every repository in the work directory, the sandbox sees a clone
 kept in the project's directory, under `git/` (see [Files](#files)),
-instead of your real `.git`. The working tree is shared, but the history isn't. Your real
-repository is visible read-only as the clone's `origin`, so
-`git fetch origin` inside the sandbox picks up your latest commits.
+instead of your real `.git`.  The working tree is shared, but the
+history isn't.  Your real repository is visible read-only as the
+clone's `origin`, so `git fetch origin` inside the sandbox picks up
+your latest commits.
 
 The first time `ai` meets a repository, it asks whether you created it.
 Answer no if the agent may have created it in an earlier session.
