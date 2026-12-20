@@ -2470,6 +2470,13 @@ else:
 
 
 def entry_point():
+    # enter_scope runs ai through the interpreter: without this, the
+    # process would be named python3.
+    try:
+        with open("/proc/self/comm", "w") as f:
+            f.write("ai")
+    except OSError:
+        pass                            # only cosmetic
     for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, stop_on_signal)
     status = 1
