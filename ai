@@ -337,14 +337,14 @@ table inet ai {
         ],
         # List of destination constraints of the form ‘[user@]dest-hostname’
         # for the AI_SSH_KEY.  An empty list means that it is unrestricted
-        # (it can be used anywhere it's accepted).
+        # (i.e., it can be used anywhere it's accepted).
         AI_SSH_HOSTS=["github.com", "gitlab.com"],
         # Environment variables of the sandbox, as NAME=value, besides the
         # few that ai sets (the environment is cleared, and these come last,
         # so they can replace them): AI_ENV in every session, AI_PROJECT_ENV
-        # in project sessions only.  They reach bwrap through a file only it
-        # can read, not on its command line, which every local user can
-        # read: they may hold secrets.
+        # in project sessions (launched with `ai -w`) only.  As they may
+        # hold secrets, they are passed to bwrap through a file, not
+        # on its command line, which every local user can read.
         AI_ENV=[],
         AI_PROJECT_ENV=[
             # Agents: update in the base home (ai without -w), for all
@@ -354,9 +354,9 @@ table inet ai {
             "COPILOT_AUTO_UPDATE=false",  # GitHub Copilot CLI
         ],
         # The events an agent may report, from its hooks, by writing one of
-        # these words to the pipe $AI_NOTIFY (see docs/notifications.md), and
-        # what the desktop notification then says.  Nothing else is accepted:
-        # the sandbox chooses the event, never the text.
+        # these words to the pipe $AI_NOTIFY (see README.md), and what
+        # the desktop notification then says.  Nothing else is
+        # accepted: the sandbox chooses the event, never the text.
         AGENT_EVENTS={
             "stop": "The agent has finished",
             "permission_prompt": "The agent asks for your permission",
