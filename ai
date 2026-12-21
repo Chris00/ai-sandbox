@@ -409,7 +409,7 @@ table inet ai {
                 "input": "The agent needs your attention",
             },
             # The whole session (sandbox, slirp4netns, ssh-agent) runs in a
-            # systemd scope with these limits; see resource_limits for the
+            # systemd scope with these limits; see _resource_limits for the
             # defaults.  The environment comes first, e.g. "AI_CPUS=2 ai -w".
             AI_MEMORY=os.environ.get("AI_MEMORY") or None,
             AI_SWAP=os.environ.get("AI_SWAP") or None,
@@ -466,48 +466,47 @@ table inet ai {
         # Checked by __post_init__.
         return dataclasses.replace(defaults, **settings, files=(path, old))
 
-def resource_limits(cfg):
-    """The limits of the scope, with their defaults, as strings."""
-    memory = str(cfg.AI_MEMORY or "50%")        # of the RAM
-    swap = cfg.AI_SWAP
-    if not swap:
-        swap = ""
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("SwapTotal:"):
-                    swap = f"{int(line.split()[1]) // 2}K"
-    cpus = str(cfg.AI_CPUS or (len(os.sched_getaffinity(0)) + 1) // 2)
-    tasks = str(cfg.AI_TASKS or 1024)           # processes and threads
-    if not (re.fullmatch("[1-9][0-9]*", cpus) and re.fullmatch("[1-9][0-9]*", tasks)):
-        die("AI_CPUS and AI_TASKS must be positive integers.")
-    return memory, str(swap), cpus, tasks
+    def _resource_limits(self):
+        """The limits of the scope, with their defaults, as strings."""
+        memory = str(self.AI_MEMORY or "50%")        # of the RAM
+        swap = self.AI_SWAP
+        if not swap:
+            swap = ""
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("SwapTotal:"):
+                        swap = f"{int(line.split()[1]) // 2}K"
+        cpus = str(self.AI_CPUS or (len(os.sched_getaffinity(0)) + 1) // 2)
+        tasks = str(self.AI_TASKS or 1024)           # processes and threads
+        if not (re.fullmatch("[1-9][0-9]*", cpus) and re.fullmatch("[1-9][0-9]*", tasks)):
+            die("AI_CPUS and AI_TASKS must be positive integers.")
+        return memory, str(swap), cpus, tasks
 
-
-def enter_scope(limits, argv):
-    """Run ai again in a systemd scope with the resource limits, if there
-    is a systemd user session."""
-    memory, swap, cpus, tasks = limits
-    try:
-        systemd = subprocess.run(["systemctl", "--user", "show-environment"],
-                                 stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL).returncode == 0
-    except OSError:
-        systemd = False
-    if systemd:
-        os.environ["AI_IN_SCOPE"] = "1"
-        os.execvp("systemd-run", [
-            "systemd-run", "--user", "--scope", "--quiet",
-            "--description=AI sandbox",
-            "-p", f"MemoryMax={memory}",
-            "-p", f"MemorySwapMax={swap}",
-            "-p", f"CPUQuota={int(cpus) * 100}%",
-            "-p", "CPUWeight=50",
-            "-p", "IOWeight=50",
-            "-p", f"TasksMax={tasks}",
-            "-p", "OOMPolicy=continue",
-            # The same Python, with the flags of the first line.
-            "--", sys.executable, "-I", "-X", "utf8", os.path.realpath(__file__), *argv])
-    print("ai: no systemd user session: running WITHOUT resource limits.", file=sys.stderr)
+    def set_resource_limits(self, argv):
+        """Run this script again in a systemd scope with the resource limits, if there
+        is a systemd user session."""
+        memory, swap, cpus, tasks = self._resource_limits()
+        try:
+            systemd = subprocess.run(["systemctl", "--user", "show-environment"],
+                                     stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL).returncode == 0
+        except OSError:
+            systemd = False
+        if systemd:
+            os.environ["AI_IN_SCOPE"] = "1"
+            os.execvp("systemd-run", [
+                "systemd-run", "--user", "--scope", "--quiet",
+                "--description=AI sandbox",
+                "-p", f"MemoryMax={memory}",
+                "-p", f"MemorySwapMax={swap}",
+                "-p", f"CPUQuota={int(cpus) * 100}%",
+                "-p", "CPUWeight=50",
+                "-p", "IOWeight=50",
+                "-p", f"TasksMax={tasks}",
+                "-p", "OOMPolicy=continue",
+                # The same Python, with the flags of the first line.
+                "--", sys.executable, "-I", "-X", "utf8", os.path.realpath(__file__), *argv])
+        print("ai: no systemd user session: running WITHOUT resource limits.", file=sys.stderr)
 
 
 # --- Helpers ------------------------------------------------------------
@@ -2377,9 +2376,8 @@ def main(argv):
         die("Cannot resolve $HOME.")
     cfg = Config.load(env["HOME"])
 
-    limits = resource_limits(cfg)
     if not env.get("AI_IN_SCOPE") and not action:
-        enter_scope(limits, argv)
+        cfg.set_resource_limits(argv)
 
     opts = parse_options(argv, action)
 

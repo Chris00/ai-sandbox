@@ -124,7 +124,7 @@ class Limits(AiTestCase):
         for name in ("AI_CPUS", "AI_TASKS"):
             for value in ("0", "-1", "x", "1.5", "1 2", "$(id)"):
                 with self.subTest(name=name, value=value):
-                    self.assertRefused(self.ai("-w", env={name: value}),
+                    self.assertRefused(self.ai("-w", env={"AI_IN_SCOPE": None, name: value}),
                                        "must be positive integers")
 
 
