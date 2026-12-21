@@ -358,11 +358,11 @@ table inet ai {
         # what the desktop notification then says.  Nothing else is accepted:
         # the sandbox chooses the event, never the text.
         AGENT_EVENTS={
-            "stop": "has finished",
-            "permission_prompt": "asks for your permission",
-            "idle_prompt": "is waiting for you",
-            "elicitation_dialog": "has a question",
-            "input": "needs your attention",
+            "stop": "The agent has finished",
+            "permission_prompt": "The agent asks for your permission",
+            "idle_prompt": "The agent is waiting for you",
+            "elicitation_dialog": "The agent has a question",
+            "input": "The agent needs your attention",
         },
         # The whole session (sandbox, slirp4netns, ssh-agent) runs in a
         # systemd scope with these limits; see resource_limits for the
@@ -1476,7 +1476,7 @@ class Session:
                     continue
                 last[event] = now
                 notify("--hint=boolean:transient:true", "-a", "ai", "-i", icon,
-                       f"ai: {name}", f"The agent {cfg.AGENT_EVENTS[event]}.")
+                       f"ai: {name}", f"{cfg.AGENT_EVENTS[event]}.")
 
     def start_agent_events(self):
         fifo = f"{self.tmp}/notify"
