@@ -7,6 +7,7 @@ kernel's own refusal.
 """
 import errno
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -112,6 +113,10 @@ class Filter(AiTestCase):
         it, on any machine; otherwise, the kernel or the machine may refuse it
         already (AF_PACKET without its module, say)."""
         if control:
+            # Inside ai (which sets AI_NOTIFY in every session), its own
+            # filter refuses them already: the test would prove nothing.
+            if os.environ.get("AI_NOTIFY"):
+                self.skipTest(f"{name}: inside ai, whose filter refuses it already")
             self.assertNotEqual(self.probe(False)[name], err, f"{name}: refused anyway")
         self.assertEqual(self.probe(True)[name], err, name)
 
