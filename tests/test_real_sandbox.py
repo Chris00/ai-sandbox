@@ -1,8 +1,10 @@
-"""The real sandbox: run on the host, with AI_TEST_REAL=1.
+"""The real sandbox.
 
 The other tests fake bwrap.  These start real sessions, and check from
-inside what the agent can do.  They can't run inside `ai` itself: it
-forbids user namespaces and mounts there.
+inside what the agent can do.  They run by default, but can't run
+inside `ai` itself, which forbids user namespaces and mounts there:
+they are skipped there, and where AI_DISABLE_REAL_SANDBOX_TESTS is set
+(on GitHub, whose bubblewrap is too old).
 """
 import os
 import unittest
@@ -10,10 +12,18 @@ from pathlib import Path
 
 from harness import AiTestCase, STUBS, q
 
-REAL = os.environ.get("AI_TEST_REAL")
+# ai sets AI_NOTIFY in every session.  The sessions that these tests
+# start set it too, but only inside their own sandboxes: this reads the
+# environment the tests themselves run in, when the module loads.
+if os.environ.get("AI_NOTIFY"):
+    SKIP = "inside ai, which forbids user namespaces"
+elif os.environ.get("AI_DISABLE_REAL_SANDBOX_TESTS"):
+    SKIP = "AI_DISABLE_REAL_SANDBOX_TESTS is set"
+else:
+    SKIP = None
 
 
-@unittest.skipUnless(REAL, "needs a real sandbox: run on the host with AI_TEST_REAL=1")
+@unittest.skipIf(SKIP, f"needs a real sandbox: {SKIP}")
 class RealSandbox(AiTestCase):
     fake_sandbox = False
     MOUNT = "/work/software/proj"

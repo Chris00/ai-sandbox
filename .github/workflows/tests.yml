@@ -37,3 +37,4 @@ jobs:
         run: tests/run.py
         env:
           AI_TEST_PROGRAM: ${{ matrix.program }}
+          AI_DISABLE_REAL_SANDBOX_TESTS: 1

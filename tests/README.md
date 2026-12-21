@@ -5,10 +5,10 @@ bwrap and what it leaves on disk.  They don't depend on its language, so
 they can check a rewrite against the same expectations.
 
 ```sh
-tests/run.py                        # all, in parallel, but the real sandbox
+tests/run.py                        # all, in parallel
 tests/run.py Promote test_cli       # the classes with these in their name
 AI_TEST_SHOW_KNOWN_BUGS=1 tests/run.py test_names
-AI_TEST_REAL=1 tests/run.py RealSandbox   # on the host
+AI_DISABLE_REAL_SANDBOX_TESTS=1 tests/run.py  # all but the real sandbox
 cd tests && python3 -m unittest test_names.Evasion -v     # one at a time
 ```
 
@@ -16,7 +16,8 @@ cd tests && python3 -m unittest test_names.Evasion -v     # one at a time
 most of the time goes to `test_names.py`, which has about 950 cases.
 
 GitHub runs them all but the real sandbox, which needs a more recent
-bubblewrap than its Ubuntu has (`.github/workflows/tests.yml`).
+bubblewrap than its Ubuntu has (`.github/workflows/tests.yml`).  Inside
+`ai`, the real sandbox can't run: it is skipped there.
 
 Nothing to install but what `ai` needs.  Each test has its
 own `$HOME` in a temporary directory; your real one isn't used, and the
