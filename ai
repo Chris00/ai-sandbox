@@ -189,6 +189,14 @@ class Config:
     files: tuple = ()
 
     def __post_init__(self):
+        self.check()
+
+        def home_patterns(patterns):
+            """A regex for the paths that match one of `patterns` or are in
+            one: "*" also matches "/"."""
+            tests = [fnmatch.translate(t) for p in patterns for t in (p, f"{p}/*")]
+            return re.compile("|".join(tests) or "(?!)")
+
         # Entries the agent creates during the session can't be protected:
         # the check at exit reports new and changed ones (and new repos).
         self.TRIGGERS = [".git", *self.PRIVATE, *self.READONLY]
@@ -197,30 +205,66 @@ class Config:
         self.home_ignore = home_patterns(self.HOME_IGNORE)
         self.home_groups = [re.compile(fnmatch.translate(p)) for p in self.HOME_GROUPS]
 
+    def check(self):
+        """Refuse settings of the wrong type: they would be taken for others,
+        a string for a list of letters, say.  Paths are made strings, tuples
+        lists."""
+        for field in dataclasses.fields(self):
+            if field.name == "files":
+                continue
+            value = getattr(self, field.name)
+            if field.type is str:
+                if isinstance(value, os.PathLike):
+                    value = os.fspath(value)
+                good = isinstance(value, str)
+            elif field.type is list:
+                if isinstance(value, tuple):
+                    value = list(value)
+                if isinstance(value, list):
+                    value = [os.fspath(v) if isinstance(v, os.PathLike) else v for v in value]
+                good = isinstance(value, list) and all(isinstance(v, str) for v in value)
+            elif field.type is dict:
+                good = isinstance(value, dict) and all(
+                    isinstance(k, str) and isinstance(v, str) for k, v in value.items())
+            else:
+                good = value is None or isinstance(value, (str, int))
+            if not good:
+                kind = field.type.__name__
+                if kind == "object":
+                    kind = "str or int"
+                die(f"{field.name} in your configuration must be a {kind}, "
+                    f"not {type(value).__name__}.")
+            setattr(self, field.name, value)
+        for e in self.AI_ENV + self.AI_PROJECT_ENV:
+            # Only the name: the value may be a secret.
+            if not re.match(r"[A-Za-z_][A-Za-z0-9_]*=", e) or "\0" in e:
+                die('AI_ENV and AI_PROJECT_ENV take NAME=value entries, not '
+                    f'"{e.partition("=")[0]}...".')
 
-def default_settings(home):
-    """The settings before your configuration changes them."""
-    return Config(
-        # The directories below, with the rest of $HOME/AI, are protected.
-        AIHOME=f"{home}/AI/home",
-        # One directory per project, named after the project's path.  It holds:
-        #   path    the project's path;
-        #   git/    the clones of its Git repos, at their path in the project;
-        #   shadow/ the private copies of its PRIVATE directories;
-        #   home/   its changes to the agent's home (the overlay's upper layer);
-        #   home.work/  the overlay's work directory.
-        PROJECTS=f"{home}/AI/projects",
-        AI_SSH_KEY=f"{home}/.ssh/id_ed25519_ai",
-        # The sandbox itself; changeable for the tests, which replace it
-        # (see tests/README.md).
-        BWRAP="/usr/bin/bwrap",
-        # The Python of JOIN_NS: this program's own, by default; changeable
-        # for the tests too.
-        PYTHON=sys.executable,
-        # Firewall of the sandbox's network: no access to the local network.
-        # 10.0.2.3 is slirp4netns's DNS forwarder; the rest of 10.0.0.0/8,
-        # including the host behind 10.0.2.2, is blocked.
-        NFT_RULES="""
+    @classmethod
+    def defaults(cls, home):
+        """The settings before your configuration changes them."""
+        return cls(
+            # The directories below, with the rest of $HOME/AI, are protected.
+            AIHOME=f"{home}/AI/home",
+            # One directory per project, named after the project's path.  It holds:
+            #   path    the project's path;
+            #   git/    the clones of its Git repos, at their path in the project;
+            #   shadow/ the private copies of its PRIVATE directories;
+            #   home/   its changes to the agent's home (the overlay's upper layer);
+            #   home.work/  the overlay's work directory.
+            PROJECTS=f"{home}/AI/projects",
+            AI_SSH_KEY=f"{home}/.ssh/id_ed25519_ai",
+            # The sandbox itself; changeable for the tests, which replace it
+            # (see tests/README.md).
+            BWRAP="/usr/bin/bwrap",
+            # The Python of JOIN_NS: this program's own, by default; changeable
+            # for the tests too.
+            PYTHON=sys.executable,
+            # Firewall of the sandbox's network: no access to the local network.
+            # 10.0.2.3 is slirp4netns's DNS forwarder; the rest of 10.0.0.0/8,
+            # including the host behind 10.0.2.2, is blocked.
+            NFT_RULES="""
 table inet ai {
     chain output {
 	type filter hook output priority 0; policy accept;
@@ -232,239 +276,195 @@ table inet ai {
     }
 }
 """,
-        LOCKDIR=f"{home}/AI/locks",
-        # The warnings of the checks, with their time.
-        AI_LOG=f"{home}/AI/warnings.log",
-        # Your files for the sandbox's /etc: each entry of this directory, if
-        # it exists, is mounted read-only at /etc/NAME in every session, where
-        # the agent can't change it.  Claude Code, for one, reads its managed
-        # settings from /etc/claude-code, and they prevail over all others.
-        AI_ETC=f"{home}/AI/etc",
-        # Directories never exposed: no work dir may be one of them, be in
-        # one or contain one.  Besides these, ai refuses /, your whole home,
-        # its hidden directories, and ai's own files: AIHOME, PROJECTS,
-        # AI_ETC... and the agent's SSH key.
-        FORBID_WORK=[f"{home}/Personal"],
-        # Files and directories in the work dir that make tools on the host
-        # run code, often just by entering the directory, opening it in an
-        # editor or building the project.  In the sandbox:
-        #
-        # - the PRIVATE ones (build output, environments) are replaced by a
-        #   private copy kept in the project's directory: the agent builds
-        #   there, and yours stay untouched;
-        PRIVATE=[
-            "target",                   # Cargo: binaries, proc macros...
-            ".venv", "venv",            # Python: activating runs their scripts
-            "node_modules",             # npm, Yarn, pnpm
-            ".direnv",                  # direnv
-        ],
-        # - the READONLY ones (configuration) are read-only: the agent sees
-        #   your settings but can't change them.
-        READONLY=[
-            ".envrc",                   # direnv
-            ".dir-locals.el", ".dir-locals-2.el",  # Emacs
-            ".vscode", ".idea", ".devcontainer",   # editors and IDEs
-            ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs",  # npm, Yarn, pnpm
-            ".cargo",                   # Cargo (runners, wrappers)
-            ".mise.toml", "mise.toml", ".tool-versions",  # mise, asdf
-            ".husky", ".pre-commit-config.yaml",  # Git hooks kept in the tree
-            ".gitmodules", ".gitattributes",
-        ],
-        # Only existing entries can be protected, except for the PRIVATE
-        # ones below, created at the top of the work dir by the tool that
-        # the file on the right signals.
-        PRIVATE_IF={
-            "target": "Cargo.toml",
-            ".venv": "pyproject.toml",
-            "node_modules": "package.json",
-            ".direnv": ".envrc",
-        },
-        # Files of the agent's home that make code run, or steer the agent,
-        # in its later sessions: changes to them during a session are
-        # reported at exit.
-        #
-        # Patterns: Paths are relative to the home; "*" matches any
-        # characters, including "/", and a directory covers what it contains.
-        HOME_TRIGGERS=[
-            ".profile", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout",
-            ".inputrc", ".zshenv", ".zprofile", ".zshrc", ".zlogin", ".config/fish",
-            ".local/bin",               # on the PATH
-            ".gitconfig", ".config/git",  # aliases, hooks, helpers
-            ".ssh/config", ".ssh/rc",   # ProxyCommand, LocalCommand
-            ".npmrc", ".config/pip", ".pip", ".cargo/config", ".cargo/config.toml",
-            # Claude Code: hooks, permissions, instructions and its own program.
-            ".claude/settings.json", ".claude/settings.local.json", ".claude/CLAUDE.md",
-            ".claude/rules", ".claude/hooks", ".claude/commands", ".claude/agents",
-            ".claude/skills", ".claude/plugins", ".claude/projects/*/memory",
-            ".local/share/claude",
-            # Other agents' settings, with their hooks.
-            ".codex/config.toml", ".copilot/hooks", ".copilot/settings.json",
-            ".kimi/config.toml",
-        ],
-        # Files of the agent's home that change in about every session, and
-        # that the reports leave out (unless they are also HOME_TRIGGERS):
-        # histories, caches, the agents' own state.  Patterns as above.
-        HOME_IGNORE=[
-            ".bash_history", ".zsh_history", ".python_history", ".node_repl_history",
-            ".lesshst", ".viminfo", ".wget-hsts", ".sqlite_history",
-            ".cache",
-            # Claude Code: its state (~/.claude.json, rewritten at every start,
-            # though it also holds the MCP servers), transcripts, to-do lists...
-            ".claude/daemon.lock", ".claude/daemon.log", ".claude/daemon.status.json",
-            ".claude.json", ".claude.json.backup", ".claude/projects/*.jsonl",
-            ".claude/file-history", ".claude/.last-cleanup", ".claude/paste-cache",
-            ".claude/todos", ".claude/shell-snapshots", ".claude/statsig",
-            ".claude/backups", ".claude/cache", ".claude/history.jsonl",
-            ".npm",                     # npm's cache
-        ],
-        # How the summaries of the changes to the agent's home (at exit, and
-        # in ai --status) show them: first what matches these patterns, in
-        # this order, a directory as one entry with the number of files
-        # changed in it (what an installation puts there belongs together),
-        # then the rest, two levels down.  A file goes with the first pattern
-        # that matches it or one of its directories, the shortest.  Patterns
-        # as above; one naming a file only puts it first.
-        HOME_GROUPS=[
-            ".claude/.credentials.json",  # Claude Code: your login, to promote?
-            ".claude/settings.json",
-            ".claude/rules/*",          # each file of instructions
-            ".claude/skills/synced/*",  # a skill from claude.ai, before...
-            ".claude/skills/*",         # ...any other skill
-            ".claude/plugins/cache/*/*",  # a plugin (cache/MARKETPLACE/PLUGIN)
-            ".claude/plugins/marketplaces/*",  # a marketplace
-            ".claude/projects/*/memory",  # a project's memory
-            ".local/share/claude/versions",  # Claude Code's versions
-        ],
-        # List of destination constraints of the form ‘[user@]dest-hostname’
-        # for the AI_SSH_KEY.  An empty list means that it is unrestricted
-        # (i.e., it can be used anywhere it's accepted).
-        AI_SSH_HOSTS=["github.com", "gitlab.com"],
-        # Environment variables of the sandbox, as NAME=value, besides the
-        # few that ai sets (the environment is cleared, and these come last,
-        # so they can replace them): AI_ENV in every session, AI_PROJECT_ENV
-        # in project sessions (launched with `ai -w`) only.  As they may
-        # hold secrets, they are passed to bwrap through a file, not
-        # on its command line, which every local user can read.
-        AI_ENV=[],
-        AI_PROJECT_ENV=[
-            # Agents: update in the base home (ai without -w), for all
-            # projects.  An update in a project would only land in its layer
-            # of the home: a copy of the whole program.
-            "DISABLE_AUTOUPDATER=1",    # Claude Code
-            "COPILOT_AUTO_UPDATE=false",  # GitHub Copilot CLI
-        ],
-        # The events an agent may report, from its hooks, by writing one of
-        # these words to the pipe $AI_NOTIFY (see README.md), and what
-        # the desktop notification then says.  Nothing else is
-        # accepted: the sandbox chooses the event, never the text.
-        AGENT_EVENTS={
-            "stop": "The agent has finished",
-            "permission_prompt": "The agent asks for your permission",
-            "idle_prompt": "The agent is waiting for you",
-            "elicitation_dialog": "The agent has a question",
-            "input": "The agent needs your attention",
-        },
-        # The whole session (sandbox, slirp4netns, ssh-agent) runs in a
-        # systemd scope with these limits; see resource_limits for the
-        # defaults.  The environment comes first, e.g. "AI_CPUS=2 ai -w".
-        AI_MEMORY=os.environ.get("AI_MEMORY") or None,
-        AI_SWAP=os.environ.get("AI_SWAP") or None,
-        AI_CPUS=os.environ.get("AI_CPUS") or None,
-        AI_TASKS=os.environ.get("AI_TASKS") or None,
-    )
+            LOCKDIR=f"{home}/AI/locks",
+            # The warnings of the checks, with their time.
+            AI_LOG=f"{home}/AI/warnings.log",
+            # Your files for the sandbox's /etc: each entry of this directory, if
+            # it exists, is mounted read-only at /etc/NAME in every session, where
+            # the agent can't change it.  Claude Code, for one, reads its managed
+            # settings from /etc/claude-code, and they prevail over all others.
+            AI_ETC=f"{home}/AI/etc",
+            # Directories never exposed: no work dir may be one of them, be in
+            # one or contain one.  Besides these, ai refuses /, your whole home,
+            # its hidden directories, and ai's own files: AIHOME, PROJECTS,
+            # AI_ETC... and the agent's SSH key.
+            FORBID_WORK=[f"{home}/Personal"],
+            # Files and directories in the work dir that make tools on the host
+            # run code, often just by entering the directory, opening it in an
+            # editor or building the project.  In the sandbox:
+            #
+            # - the PRIVATE ones (build output, environments) are replaced by a
+            #   private copy kept in the project's directory: the agent builds
+            #   there, and yours stay untouched;
+            PRIVATE=[
+                "target",                   # Cargo: binaries, proc macros...
+                ".venv", "venv",            # Python: activating runs their scripts
+                "node_modules",             # npm, Yarn, pnpm
+                ".direnv",                  # direnv
+            ],
+            # - the READONLY ones (configuration) are read-only: the agent sees
+            #   your settings but can't change them.
+            READONLY=[
+                ".envrc",                   # direnv
+                ".dir-locals.el", ".dir-locals-2.el",  # Emacs
+                ".vscode", ".idea", ".devcontainer",   # editors and IDEs
+                ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs",  # npm, Yarn, pnpm
+                ".cargo",                   # Cargo (runners, wrappers)
+                ".mise.toml", "mise.toml", ".tool-versions",  # mise, asdf
+                ".husky", ".pre-commit-config.yaml",  # Git hooks kept in the tree
+                ".gitmodules", ".gitattributes",
+            ],
+            # Only existing entries can be protected, except for the PRIVATE
+            # ones below, created at the top of the work dir by the tool that
+            # the file on the right signals.
+            PRIVATE_IF={
+                "target": "Cargo.toml",
+                ".venv": "pyproject.toml",
+                "node_modules": "package.json",
+                ".direnv": ".envrc",
+            },
+            # Files of the agent's home that make code run, or steer the agent,
+            # in its later sessions: changes to them during a session are
+            # reported at exit.
+            #
+            # Patterns: Paths are relative to the home; "*" matches any
+            # characters, including "/", and a directory covers what it contains.
+            HOME_TRIGGERS=[
+                ".profile", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout",
+                ".inputrc", ".zshenv", ".zprofile", ".zshrc", ".zlogin", ".config/fish",
+                ".local/bin",               # on the PATH
+                ".gitconfig", ".config/git",  # aliases, hooks, helpers
+                ".ssh/config", ".ssh/rc",   # ProxyCommand, LocalCommand
+                ".npmrc", ".config/pip", ".pip", ".cargo/config", ".cargo/config.toml",
+                # Claude Code: hooks, permissions, instructions and its own program.
+                ".claude/settings.json", ".claude/settings.local.json", ".claude/CLAUDE.md",
+                ".claude/rules", ".claude/hooks", ".claude/commands", ".claude/agents",
+                ".claude/skills", ".claude/plugins", ".claude/projects/*/memory",
+                ".local/share/claude",
+                # Other agents' settings, with their hooks.
+                ".codex/config.toml", ".copilot/hooks", ".copilot/settings.json",
+                ".kimi/config.toml",
+            ],
+            # Files of the agent's home that change in about every session, and
+            # that the reports leave out (unless they are also HOME_TRIGGERS):
+            # histories, caches, the agents' own state.  Patterns as above.
+            HOME_IGNORE=[
+                ".bash_history", ".zsh_history", ".python_history", ".node_repl_history",
+                ".lesshst", ".viminfo", ".wget-hsts", ".sqlite_history",
+                ".cache",
+                # Claude Code: its state (~/.claude.json, rewritten at every start,
+                # though it also holds the MCP servers), transcripts, to-do lists...
+                ".claude/daemon.lock", ".claude/daemon.log", ".claude/daemon.status.json",
+                ".claude.json", ".claude.json.backup", ".claude/projects/*.jsonl",
+                ".claude/file-history", ".claude/.last-cleanup", ".claude/paste-cache",
+                ".claude/todos", ".claude/shell-snapshots", ".claude/statsig",
+                ".claude/backups", ".claude/cache", ".claude/history.jsonl",
+                ".npm",                     # npm's cache
+            ],
+            # How the summaries of the changes to the agent's home (at exit, and
+            # in ai --status) show them: first what matches these patterns, in
+            # this order, a directory as one entry with the number of files
+            # changed in it (what an installation puts there belongs together),
+            # then the rest, two levels down.  A file goes with the first pattern
+            # that matches it or one of its directories, the shortest.  Patterns
+            # as above; one naming a file only puts it first.
+            HOME_GROUPS=[
+                ".claude/.credentials.json",  # Claude Code: your login, to promote?
+                ".claude/settings.json",
+                ".claude/rules/*",          # each file of instructions
+                ".claude/skills/synced/*",  # a skill from claude.ai, before...
+                ".claude/skills/*",         # ...any other skill
+                ".claude/plugins/cache/*/*",  # a plugin (cache/MARKETPLACE/PLUGIN)
+                ".claude/plugins/marketplaces/*",  # a marketplace
+                ".claude/projects/*/memory",  # a project's memory
+                ".local/share/claude/versions",  # Claude Code's versions
+            ],
+            # List of destination constraints of the form ‘[user@]dest-hostname’
+            # for the AI_SSH_KEY.  An empty list means that it is unrestricted
+            # (i.e., it can be used anywhere it's accepted).
+            AI_SSH_HOSTS=["github.com", "gitlab.com"],
+            # Environment variables of the sandbox, as NAME=value, besides the
+            # few that ai sets (the environment is cleared, and these come last,
+            # so they can replace them): AI_ENV in every session, AI_PROJECT_ENV
+            # in project sessions (launched with `ai -w`) only.  As they may
+            # hold secrets, they are passed to bwrap through a file, not
+            # on its command line, which every local user can read.
+            AI_ENV=[],
+            AI_PROJECT_ENV=[
+                # Agents: update in the base home (ai without -w), for all
+                # projects.  An update in a project would only land in its layer
+                # of the home: a copy of the whole program.
+                "DISABLE_AUTOUPDATER=1",    # Claude Code
+                "COPILOT_AUTO_UPDATE=false",  # GitHub Copilot CLI
+            ],
+            # The events an agent may report, from its hooks, by writing one of
+            # these words to the pipe $AI_NOTIFY (see README.md), and what
+            # the desktop notification then says.  Nothing else is
+            # accepted: the sandbox chooses the event, never the text.
+            AGENT_EVENTS={
+                "stop": "The agent has finished",
+                "permission_prompt": "The agent asks for your permission",
+                "idle_prompt": "The agent is waiting for you",
+                "elicitation_dialog": "The agent has a question",
+                "input": "The agent needs your attention",
+            },
+            # The whole session (sandbox, slirp4netns, ssh-agent) runs in a
+            # systemd scope with these limits; see resource_limits for the
+            # defaults.  The environment comes first, e.g. "AI_CPUS=2 ai -w".
+            AI_MEMORY=os.environ.get("AI_MEMORY") or None,
+            AI_SWAP=os.environ.get("AI_SWAP") or None,
+            AI_CPUS=os.environ.get("AI_CPUS") or None,
+            AI_TASKS=os.environ.get("AI_TASKS") or None,
+        )
 
-
-def home_patterns(patterns):
-    """A regex for the paths that match one of `patterns` or are in one:
-    "*" also matches "/"."""
-    tests = [fnmatch.translate(t) for p in patterns for t in (p, f"{p}/*")]
-    return re.compile("|".join(tests) or "(?!)")
-
-
-def check_settings(settings):
-    """Refuse settings of the wrong type: they would be taken for others,
-    a string for a list of letters, say."""
-    for field in dataclasses.fields(Config):
-        if field.name not in settings:
-            continue
-        value = settings[field.name]
-        if field.type is str:
-            if isinstance(value, os.PathLike):
-                value = settings[field.name] = os.fspath(value)
-            good = isinstance(value, str)
-        elif field.type is list:
-            if isinstance(value, tuple):
-                value = settings[field.name] = list(value)
-            if isinstance(value, list):
-                value = settings[field.name] = [
-                    os.fspath(v) if isinstance(v, os.PathLike) else v for v in value]
-            good = isinstance(value, list) and all(isinstance(v, str) for v in value)
-        elif field.type is dict:
-            good = isinstance(value, dict) and all(
-                isinstance(k, str) and isinstance(v, str) for k, v in value.items())
-        else:
-            good = value is None or isinstance(value, (str, int))
-        if not good:
-            kind = field.type.__name__
-            if kind == "object":
-                kind = "str or int"
-            die(f"{field.name} in your configuration must be a {kind}, "
-                f"not {type(value).__name__}.")
-
-
-def load_config(home):
-    """The settings, changed by your configuration: Python code, run
-    after the defaults are set, which it can change (with "+=" to add to
-    a list).  It also has HOME."""
-    path, old = f"{home}/AI/config.py", f"{home}/AI/config"
-    defaults = default_settings(home)
-    # By name, for your configuration, which sees them as variables.
-    settings = {field.name: getattr(defaults, field.name)
-                for field in dataclasses.fields(Config) if field.name != "files"}
-    if os.path.lexists(path):
-        # It runs with your rights: refuse it if someone else could have
-        # changed it.
-        try:
-            st = os.stat(path)
-        except OSError as e:
-            die(f"{path}: {e.strerror}.")
-        if st.st_uid != os.geteuid() or st.st_mode & 0o022:
-            die(f"{path} must be yours, and writable by you only (chmod 600).")
-        namespace = dict(settings, HOME=home, __file__=path, __name__="ai_config")
-        try:
-            with open(path, "rb") as f:
-                source = f.read()
-            exec(compile(source, path, "exec"), namespace)
-        except SystemExit:
-            raise
-        except BaseException as e:
-            if isinstance(e, SyntaxError):
-                lines = [e.lineno]
-            else:
-                lines = [f.lineno for f in traceback.extract_tb(e.__traceback__)
-                         if f.filename == path]
-            # None when compiling it fails otherwise: too complex, say.
-            where = f"{path}, line {lines[-1]}" if lines and lines[-1] else path
-            die(f"{where}: {type(e).__name__}: {e}")
-        # A misspelt setting would otherwise do nothing: FORBID_WORKS, say.
-        unknown = sorted(name for name in namespace if re.fullmatch("[A-Z][A-Z0-9_]*", name)
-                         and name not in settings and name != "HOME")
-        if unknown:
-            die(f"{path}: no such setting: {', '.join(unknown)} (name your own "
-                "variables in lowercase).")
-        settings = {name: namespace.get(name, value) for name, value in settings.items()}
-    elif os.path.lexists(old):
-        # Going on without it would drop what it asks: FORBID_WORK, for one.
-        die(f"{old} is in bash, which ai no longer reads: write it in Python, "
-            f"as {path} (see the README).")
-    check_settings(settings)
-    for e in settings["AI_ENV"] + settings["AI_PROJECT_ENV"]:
-        # Only the name: the value may be a secret.
-        if not re.match(r"[A-Za-z_][A-Za-z0-9_]*=", e) or "\0" in e:
-            die('AI_ENV and AI_PROJECT_ENV take NAME=value entries, not '
-                f'"{e.partition("=")[0]}...".')
-    return dataclasses.replace(defaults, **settings, files=(path, old))
-
+    @classmethod
+    def load(cls, home):
+        """The settings, changed by your configuration: Python code, run
+        after the defaults are set, which it can change (with "+=" to add to
+        a list).  It also has HOME."""
+        path, old = f"{home}/AI/config.py", f"{home}/AI/config"
+        defaults = cls.defaults(home)
+        # By name, for your configuration, which sees them as variables.
+        settings = {field.name: getattr(defaults, field.name)
+                    for field in dataclasses.fields(cls) if field.name != "files"}
+        if os.path.lexists(path):
+            # It runs with your rights: refuse it if someone else could have
+            # changed it.
+            try:
+                st = os.stat(path)
+            except OSError as e:
+                die(f"{path}: {e.strerror}.")
+            if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+                die(f"{path} must be yours, and writable by you only (chmod 600).")
+            namespace = dict(settings, HOME=home, __file__=path, __name__="ai_config")
+            try:
+                with open(path, "rb") as f:
+                    source = f.read()
+                exec(compile(source, path, "exec"), namespace)
+            except SystemExit:
+                raise
+            except BaseException as e:
+                if isinstance(e, SyntaxError):
+                    lines = [e.lineno]
+                else:
+                    lines = [f.lineno for f in traceback.extract_tb(e.__traceback__)
+                             if f.filename == path]
+                # None when compiling it fails otherwise: too complex, say.
+                where = f"{path}, line {lines[-1]}" if lines and lines[-1] else path
+                die(f"{where}: {type(e).__name__}: {e}")
+            # A misspelt setting would otherwise do nothing: FORBID_WORKS, say.
+            unknown = sorted(name for name in namespace if re.fullmatch("[A-Z][A-Z0-9_]*", name)
+                             and name not in settings and name != "HOME")
+            if unknown:
+                die(f"{path}: no such setting: {', '.join(unknown)} (name your own "
+                    "variables in lowercase).")
+            settings = {name: namespace.get(name, value) for name, value in settings.items()}
+        elif os.path.lexists(old):
+            # Going on without it would drop what it asks: FORBID_WORK, for one.
+            die(f"{old} is in bash, which ai no longer reads: write it in Python, "
+                f"as {path} (see the README).")
+        # Checked by __post_init__.
+        return dataclasses.replace(defaults, **settings, files=(path, old))
 
 def resource_limits(cfg):
     """The limits of the scope, with their defaults, as strings."""
@@ -2375,7 +2375,7 @@ def main(argv):
     env = os.environ
     if "HOME" not in env:
         die("Cannot resolve $HOME.")
-    cfg = load_config(env["HOME"])
+    cfg = Config.load(env["HOME"])
 
     limits = resource_limits(cfg)
     if not env.get("AI_IN_SCOPE") and not action:

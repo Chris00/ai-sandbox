@@ -730,7 +730,7 @@ Without a systemd user session, `ai` runs without limits and says so.
 ## Configuration
 
 `ai` reads `~/AI/config.py`, if it exists: Python code, run after the
-defaults are set (in `default_settings`, at the top of the script), with
+defaults are set (in `Config.defaults`, at the top of the script), with
 these settings as variables, and `HOME`. Since it runs with your rights,
 it must be yours and writable by you only. Make it readable by you only
 too if it holds secrets:
@@ -758,7 +758,7 @@ FORBID_WORK += [f"{HOME}/Documents/taxes"]
 ```
 
 Use `+=` to add to a list: `=` replaces it, defaults included. The other
-settings of `default_settings` can be changed the same way. A setting of
+settings of `Config.defaults` can be changed the same way. A setting of
 the wrong type, or an error in the file, stops `ai` with the line
 concerned; so does an unknown name in capitals, as a misspelt setting
 would otherwise do nothing: name your own variables in lowercase.
