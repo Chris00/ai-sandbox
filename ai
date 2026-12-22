@@ -229,7 +229,7 @@ class Config:
             else:
                 good = value is None or isinstance(value, (str, int))
             if not good:
-                kind = field.type.__name__
+                kind = getattr(field.type, "__name__", field.type)
                 if kind == "object":
                     kind = "str or int"
                 die(f"{field.name} in your configuration must be a {kind}, "
