@@ -309,6 +309,7 @@ table inet ai {
                 ".dir-locals.el", ".dir-locals-2.el",  # Emacs
                 ".vscode", ".idea", ".devcontainer",   # editors and IDEs
                 ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs",  # npm, Yarn, pnpm
+                "pyrefly.toml", "pyrightconfig.json", # Python lang servers
                 ".cargo",                   # Cargo (runners, wrappers)
                 ".mise.toml", "mise.toml", ".tool-versions",  # mise, asdf
                 ".husky", ".pre-commit-config.yaml",  # Git hooks kept in the tree
