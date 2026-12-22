@@ -69,6 +69,7 @@
 # They are never parsed from lines of text, and what is shown goes
 # through safe.
 
+from typing import NoReturn
 import dataclasses
 import errno
 import fcntl
@@ -86,6 +87,7 @@ import tempfile
 import threading
 import time
 import traceback
+from typing import NoReturn
 
 ENCODING = dict(encoding="utf-8", errors="surrogateescape")
 
@@ -242,7 +244,7 @@ class Config:
                     f'"{e.partition("=")[0]}...".')
 
     @classmethod
-    def defaults(cls, home):
+    def defaults(cls, home: str):
         """The settings before your configuration changes them."""
         return cls(
             # The directories below, with the rest of $HOME/AI, are protected.
@@ -516,7 +518,7 @@ CONTROLS = re.compile("[\x00-\x1f\x7f-\x9f]")
 CONTROLS_IN_TEXT = re.compile("[\x01-\x08\x0b-\x1f\x7f-\x9f]")
 
 
-def safe(name):
+def safe(name: str) -> str:
     """`name` with the control characters, which could drive your
     terminal, replaced by "?".  For what may come from the agent: the
     names of files in the work dir, for one, so for every path shown.
@@ -524,26 +526,26 @@ def safe(name):
     return CONTROLS.sub("?", name)
 
 
-def safe_text(text):
+def safe_text(text: str) -> str:
     """Like safe, but keep tabs and newlines."""
     return CONTROLS_IN_TEXT.sub("?", text)
 
 
-def indent(lines):
+def indent(lines: str) -> str:
     """Show the lines, made safe, indented."""
     return "".join(f"  {line}\n" for line in safe_text(lines).split("\n"))
 
 
-def warn(message):
+def warn(message: str) -> None:
     print(message, file=sys.stderr)
 
 
-def die(message):
+def die(message: str) -> NoReturn:
     warn(f"ai: {safe(message)}")
     raise Exit(1)
 
 
-def shown_from(path, base, mark):
+def shown_from(path: str, base: str, mark: str) -> str:
     """`path` to show: starting with `mark` if it is `base` or under it."""
     if path == base:
         return mark
@@ -552,46 +554,46 @@ def shown_from(path, base, mark):
     return safe(path)
 
 
-def rel_to_pwd(path):
+def rel_to_pwd(path: str) -> str:
     """`path` to show, relative to the current directory if under it."""
     return shown_from(path, PWD, ".")
 
 
-def rel_to_home(path):
+def rel_to_home(path: str) -> str:
     """`path` to show, relative to your home if under it."""
     return shown_from(path, os.environ["HOME"], "~")
 
 
-def glob_escape(path):
+def glob_escape(path: str) -> str:
     """`path` as a pattern matching itself only (for find's -path...)."""
     return re.sub(r"([\\*?\[\]])", r"\\\1", path)
 
 
-def under(a, b):
+def under(a: str, b: str) -> bool:
     """True if the path `a` is `b` or in it, going by the names alone."""
     return a == b or a.startswith(f"{b}/")
 
 
-def inside(a, b):
+def inside(a: str, b: str) -> bool:
     """True if `a`, a realpath, is `b` or in it.  `b` may not exist; its
     symlinks are resolved."""
     return under(a, os.path.realpath(b))
 
 
-def overlaps(a, b):
+def overlaps(a: str, b: str) -> bool:
     """True if `a`, a realpath, is `b` or in it or contains `b`.  `b` may
     not exist; its symlinks are resolved."""
     b = os.path.realpath(b)
     return under(a, b) or under(b, a)
 
 
-def read_path_file(path):
+def read_path_from_file(path: str) -> str:
     """The path recorded in the file `path`, ending with a newline."""
     with open(path, "rb") as f:
         return os.fsdecode(f.read()).removesuffix("\n")
 
 
-def git_link_target(f):
+def git_link_target(f: str) -> str:
     """Where a .git symlink or gitfile ("gitdir: PATH") points to."""
     if os.path.islink(f):
         return os.path.realpath(f)
@@ -601,7 +603,7 @@ def git_link_target(f):
     return os.path.realpath(os.path.join(os.path.dirname(f), target))
 
 
-def confirm(question):
+def confirm(question: str) -> bool:
     """True if the user answers yes, on the terminal."""
     try:
         # Unbuffered: what is typed next is for the next question.
@@ -620,17 +622,17 @@ def capture(argv, **kwargs):
     return p.stdout.removesuffix("\n") if p.returncode == 0 else None
 
 
-def git(*args):
+def git(*args) -> list[str]:
     """Host-side Git: never run hooks or the fsmonitor."""
     return ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args]
 
 
-def git_config(*args):
+def git_config(*args) -> list[str]:
     """Writing the config file directly runs nothing, follows no include."""
     return ["/usr/bin/git", "config", "--file", *args]
 
 
-def find(*args, quiet=False, cwd=None):
+def find(*args, quiet: bool = False, cwd=None):
     """What `find ARGS -print0` or `-printf '...\\0'` prints, as a list.
     The real find, for what a tree from the agent can be: deeper than a
     path can be long, say.  quiet: without its errors, on a tree that may
@@ -658,7 +660,7 @@ def du(path):
     return p.stdout.split("\t", 1)[0]
 
 
-def timestamp(when=None, fmt="%F %T"):
+def timestamp(when: float | None = None, fmt: str = "%F %T") -> str:
     return time.strftime(fmt, time.localtime(when))
 
 
@@ -726,7 +728,7 @@ def check_plain_config(g):
         die(f"{config} is not a plain file: not touching {g.removesuffix('/.git')}.")
 
 
-def git_repos(path, quiet=False):
+def git_repos(path: str, quiet: bool = False):
     """The .git directories under `path`, shallowest first, so that an
     enclosing repo comes before the repos nested in it."""
     found = find(path, "-name", ".git", "-type", "d", "-prune", "-printf", "%d\t%p\\0", quiet=quiet)
@@ -741,12 +743,12 @@ def git_repos(path, quiet=False):
 # inherited, unless asked.
 
 
-def session_lock(cfg, path):
+def session_lock(cfg: Config, path: str) -> str:
     """The lock file of the session working in `path`."""
     return f"{cfg.LOCKDIR}/{hash_path(path)}.session"
 
 
-def is_locked(path):
+def is_locked(path: str) -> bool:
     """True if someone holds the lock file `path`."""
     try:
         fd = os.open(path, os.O_RDONLY)
@@ -761,11 +763,11 @@ def is_locked(path):
         os.close(fd)
 
 
-def open_lock(path):
+def open_lock(path: str):
     return os.open(path, os.O_WRONLY | os.O_CREAT, 0o666)
 
 
-def lock_work_path(cfg, path):
+def lock_work_path(cfg: Config, path: str) -> None:
     """Refuse to start when another session's work dir is `path`, contains
     it or is inside it; otherwise register it.  The lock stays held until
     the program exits.  Each session holds a lock on a file in LOCKDIR
@@ -786,7 +788,7 @@ def lock_work_path(cfg, path):
         if not is_locked(f):
             os.unlink(f)                # nobody holds it: a finished session
             continue
-        other = read_path_file(f)
+        other = read_path_from_file(f)
         if other == path:
             die(f"A session is running in {path}.")
         if under(path, other):
@@ -828,7 +830,7 @@ def lock_home(cfg, shared):
 HELD_LOCKS = []                         # so that they aren't collected
 
 
-def register_project(cfg, path):
+def register_project(cfg: Config, path: str):
     """Refuse `path` as a project if a recorded project contains it or is
     inside it (a repo in both would get two clones); otherwise create the
     project's directory and return it.  You must call it with the
@@ -837,7 +839,7 @@ def register_project(cfg, path):
 
     `path` must be the realpath."""
     for f in project_path_files(cfg):
-        other = read_path_file(f)
+        other = read_path_from_file(f)
         if other == path:
             continue
         if under(path, other):
@@ -854,7 +856,7 @@ def register_project(cfg, path):
     return project
 
 
-def project_path_files(cfg):
+def project_path_files(cfg: Config):
     """The file of each project recording its path."""
     try:
         names = sorted(os.listdir(cfg.PROJECTS), key=os.fsencode)
@@ -907,7 +909,7 @@ def home_group(cfg, path):
     return None
 
 
-def summarize_home(cfg, changes, only_triggers=False):
+def summarize_home(cfg: Config, changes, only_triggers: bool = False) -> str:
     """Sum up `changes`, files of the agent's home as pairs (TYPE, PATH),
     TYPE "d" for a deletion, "f" otherwise, PATH relative to the home: one
     line per entry, those of HOME_GROUPS first, then the others two levels
@@ -916,7 +918,7 @@ def summarize_home(cfg, changes, only_triggers=False):
     only those are shown.  Of the files of HOME_IGNORE that aren't
     triggers, only the number is given.  Empty if there is nothing to show."""
     ignored = 0
-    entries = {}                        # key -> [rank, first, count, marked]
+    entries: dict[str, tuple[int, str, int, bool]] = {} # key -> (rank, first, count, marked)
     for kind, path in changes:
         path = safe(path)               # from the agent
         trigger = bool(cfg.home_triggers.match(path))
@@ -931,9 +933,8 @@ def summarize_home(cfg, changes, only_triggers=False):
             key = f"{parts[0]}/{parts[1]}/" if len(parts) > 2 else path
             rank = len(cfg.HOME_GROUPS)
         first = f"{path} (deleted)" if kind == "d" else path
-        entry = entries.setdefault(key, [rank, first, 0, False])
-        entry[2] += 1
-        entry[3] = entry[3] or trigger
+        rank, first, count, marked = entries.get(key, (rank, first, 0, False))
+        entries[key] = (rank, first, count + 1, marked or trigger)
     lines = []
     for key, (_, first, count, marked) in sorted(
             entries.items(), key=lambda e: (e[1][0], os.fsencode(e[0]))):
@@ -1004,7 +1005,7 @@ class WorkDir:
     # The mount points created in your tree, removed at exit.
     created: list = dataclasses.field(default_factory=list)
 
-    def hidden(self):
+    def _hidden(self):
         """What the sandbox doesn't see of it, as find tests: each .git
         (replaced by a clone) and the directories replaced by private
         copies.  The checks on the work dir skip them: hard links or sockets
@@ -1019,17 +1020,18 @@ class WorkDir:
         work dir or to a read-only file in it: writing through the first name
         changes the others.  Files whose names in it are all read-only aren't
         reported.  One per line, made safe."""
-        files = {}                      # inode -> [links, seen, writable, read-only]
-        for entry in find(self.path, *self.hidden(), "-type", "f", "-links", "+1",
+        # inode -> (links, seen, writable, read-only)
+        files: dict[str, tuple[int, int, str|None, str|None]] = {}
+        for entry in find(self.path, *self._hidden(), "-type", "f", "-links", "+1",
                           "-printf", "%D:%i %n %p\\0"):
             inode, links, path = entry.split(" ", 2)
-            f = files.setdefault(inode, [int(links), 0, None, None])
-            f[1] += 1
+            _, seen, writable, read_only = files.get(inode, (0, 0, None, None))
             if any(under(path, ro) for ro in self.ro_paths):
-                f[3] = f[3] or path
+                read_only = read_only or path
             else:
-                f[2] = f[2] or path
-        lines = []
+                writable = writable or path
+            files[inode] = (int(links), seen + 1, writable, read_only)
+        lines: list[str] = []
         for links, seen, writable, read_only in files.values():
             if writable is None:
                 continue
@@ -1053,20 +1055,20 @@ class WorkDir:
         """Unix sockets or named pipes in it, one per line, made safe.  They
         work across namespaces: the sandbox could talk to the host program
         listening on one, bypassing the firewall."""
-        return "\n".join(map(safe, find(self.path, *self.hidden(),
+        return "\n".join(map(safe, find(self.path, *self._hidden(),
                                         "(", "-type", "s", "-o", "-type", "p", ")", "-print0")))
 
-    def outside_symlinks(self):
+    def outside_symlinks(self) -> set[tuple[str, str]]:
         """Symlinks in it resolving outside it, as a set of (LINK, TARGET),
         to compare: what is shown of two names can be the same."""
         found = set()
-        for f in find(self.path, *self.hidden(), "-type", "l", "-print0"):
+        for f in find(self.path, *self._hidden(), "-type", "l", "-print0"):
             if not inside(os.path.realpath(f), self.path):
                 found.add((f, os.readlink(f)))
         return found
 
-    def has_python_files(self):
-        return bool(find(self.path, *self.hidden(), "-name", "*.py", "-print0", "-quit"))
+    def has_python_files(self) -> bool:
+        return bool(find(self.path, *self._hidden(), "-name", "*.py", "-print0", "-quit"))
 
 
 def protect_repos(work, args):
@@ -1142,7 +1144,7 @@ def protect_repos(work, args):
                  "--ro-bind", g, f"{upstream}/.git"]
 
 
-def protect_tool_files(cfg, work, args):
+def protect_tool_files(cfg: Config, work: WorkDir, args: list[str]):
     """In the sandbox, replace the PRIVATE entries of the work dir by
     private copies kept in the project's shadow/, and make the READONLY
     ones read-only.  Symlinks are skipped: a mount on one would land
@@ -1346,7 +1348,7 @@ class Session:
     ssh: bool
     read_only: list
     cmd: list
-    work: WorkDir = None
+    work: WorkDir | None  # None without -w
     tmp: str = None
     bwrap: subprocess.Popen = None
     agent_pid: int = None
@@ -1371,7 +1373,7 @@ class Session:
 
     # --- During the session ---------------------------------------------
 
-    def report_trigger(self, path):
+    def report_trigger(self, path: str) -> None:
         """A new TRIGGERS entry `path` appeared in the work dir.  Log it and,
         when possible, show a desktop notification."""
         cfg, top = self.cfg, self.work.path
@@ -1570,7 +1572,7 @@ class Session:
 
     # --- The end --------------------------------------------------------
 
-    def report(self, links, triggers, home_summary):
+    def report(self, links, triggers: list[str], home_summary: str) -> str:
         """The report at exit on the session, with `home_summary`, a summary
         of the changes to the agent's home."""
         cfg, work = self.cfg, self.work
@@ -1687,7 +1689,7 @@ class Session:
             shutil.rmtree(self.tmp, ignore_errors=True)
 
 
-def check_session_tools(cfg):
+def check_session_tools(cfg: Config):
     if not os.path.isdir(cfg.AIHOME):
         die(f"Create the directory '{cfg.AIHOME}' with minimal configuration files.")
     if not os.access(cfg.BWRAP, os.X_OK):
@@ -1712,7 +1714,7 @@ def check_session_tools(cfg):
     return nft
 
 
-def check_work_path(cfg, work_path, home):
+def check_work_path(cfg: Config, work_path: str, home: str):
     if work_path == "/":
         die("Refusing to expose the whole file system.")
     if under(home, work_path):
@@ -1729,7 +1731,7 @@ def check_work_path(cfg, work_path, home):
             die(f"Refusing to expose {p} (FORBID_WORK).")
 
 
-def warn_about_pycache(cfg, work):
+def warn_about_pycache(cfg: Config, work: str):
     # Python on your machine would otherwise use the bytecode (.pyc) the
     # agent can leave in __pycache__ directories next to the sources.  A
     # relative value (Python doesn't expand "~") is resolved against the
@@ -2268,7 +2270,7 @@ def list_projects(cfg):
     running and those whose directory is gone."""
     rows = []
     for f in project_path_files(cfg):
-        path = read_path_file(f)
+        path = read_path_from_file(f)
         if not os.path.isdir(path):
             state = f"gone: ai --forget {rel_to_home(path)}"
         elif is_locked(session_lock(cfg, path)):
@@ -2297,7 +2299,7 @@ class Options:
     forget_dir: str = None
 
 
-def parse_options(argv, action):
+def parse_options(argv, action) -> Options:
     """The options of `argv`; `action` is the command it asks for (status,
     promote, reset, forget or list), if any."""
     opts = Options()
