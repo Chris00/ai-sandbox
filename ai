@@ -1340,38 +1340,31 @@ def background(target, *args):
     return thread
 
 
-@dataclasses.dataclass
-class Session:
-    """A session and what is needed to end it."""
-    cfg: Config
-    nft: str
-    ssh: bool
-    read_only: list
-    cmd: list
-    work: WorkDir | None  # None without -w
-    tmp: str = None
-    bwrap: subprocess.Popen = None
-    agent_pid: int = None
-    # The network: slirp4netns, once started, unless the session is ending.
-    slirp: subprocess.Popen = None
-    network_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
-    network_ending: bool = False
-    network_thread: threading.Thread = None
-    # New tool files, as they appear.
-    watch: subprocess.Popen = None
-    watch_reader: threading.Thread = None
-    # The agent's events: ai holds the pipe open for writing for the whole
-    # session, so that a hook never waits for a reader, and the reader sees
-    # no end of file when a hook closes it: only at the end.
-    events_writer: int = None
-    events_reader: threading.Thread = None
-    # The snapshots for the checks at exit, once the sandbox is about to start.
-    symlinks_before: set = None
-    triggers_before: set = None
-    home_before: set = None
-    home_watch: tuple = ()
+def stop_process(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
 
-    # --- During the session ---------------------------------------------
+
+@dataclasses.dataclass
+class WorkMonitor:
+    """What appears in the work dir during the session: compared, at exit,
+    with what was there when this was created, just before the sandbox
+    starts; and, once `start` is called, reported as it appears."""
+    cfg: Config
+    work: WorkDir
+    tmp: str
+    watch: subprocess.Popen | None = None
+    watch_reader: threading.Thread | None = None
+
+    def __post_init__(self):
+        self.symlinks_before = self.work.outside_symlinks()
+        self.triggers_before = host_triggers(self.cfg, self.work.path)
 
     def report_trigger(self, path: str) -> None:
         """A new TRIGGERS entry `path` appeared in the work dir.  Log it and,
@@ -1416,7 +1409,7 @@ class Session:
                         seen.add(p)
                         self.report_trigger(p)
 
-    def start_watch(self):
+    def start(self):
         """Watch the work dir for new TRIGGERS entries until the end.  Returns
         once the watches are set, so that nothing the sandbox creates is missed."""
         cfg = self.cfg
@@ -1449,6 +1442,54 @@ class Session:
             for line in os.fsdecode(f.read()).split("\n"):
                 if re.search("error|failed|limit", line, re.I):
                     warn(safe(line))
+
+    def stop(self):
+        if self.watch:
+            stop_process(self.watch)
+        if self.watch_reader:
+            self.watch_reader.join(timeout=5)
+
+    def changes(self) -> tuple[list[str], list[str]]:
+        """The new symlinks out of the work dir, and the new or changed files
+        that can run code on the host, made safe."""
+        work = self.work
+        links = sorted((f"{rel_to_pwd(f)} → {safe(target)}" for f, target in
+                        work.outside_symlinks() - self.symlinks_before), key=os.fsencode)
+        new = host_triggers(self.cfg, work.path) - self.triggers_before
+        triggers = [safe(p) for p in sorted({p for p, _ in new} - work.protected,
+                                            key=os.fsencode)]
+        return links, triggers
+
+
+@dataclasses.dataclass
+class Session:
+    """A session and what is needed to end it."""
+    cfg: Config
+    nft: str
+    ssh: bool
+    read_only: list
+    cmd: list
+    work: WorkDir | None  # None without -w
+    tmp: str = None
+    bwrap: subprocess.Popen = None
+    agent_pid: int = None
+    # The network: slirp4netns, once started, unless the session is ending.
+    slirp: subprocess.Popen = None
+    network_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    network_ending: bool = False
+    network_thread: threading.Thread = None
+    # Once the sandbox is about to start, with -w.
+    monitor: WorkMonitor | None = None
+    # The agent's events: ai holds the pipe open for writing for the whole
+    # session, so that a hook never waits for a reader, and the reader sees
+    # no end of file when a hook closes it: only at the end.
+    events_writer: int = None
+    events_reader: threading.Thread = None
+    # The snapshot for the check at exit, once the sandbox is about to start.
+    home_before: set = None
+    home_watch: tuple = ()
+
+    # --- During the session ---------------------------------------------
 
     def watch_agent_events(self, fd, name):
         """Read the events the agent reports (the pipe $AI_NOTIFY), one word
@@ -1648,11 +1689,10 @@ class Session:
             warn_about_pycache(cfg, work)
             # Snapshots for the checks at exit, taken after protect_repos, whose
             # changes to the repos' config must not be reported.
-            self.symlinks_before = work.outside_symlinks()
-            self.triggers_before = host_triggers(cfg, work.path)
+            self.monitor = WorkMonitor(cfg, work, self.tmp)
             # Report new tool files as they appear, not only at exit.
             if shutil.which("inotifywait"):
-                self.start_watch()
+                self.monitor.start()
                 if not shutil.which("notify-send"):
                     warn("notify-send is missing: new tool files are only logged "
                          "(e.g. 'apt install libnotify-bin').")
@@ -1722,24 +1762,14 @@ class Session:
                              "the base version.")
         return "\n".join(lines) + "\n"
 
-    def stop_process(self, proc):
-        if proc is None or proc.poll() is not None:
-            return
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-
     def stop_everything(self):
         # What the report at exit covers must have ended: it could go on
         # changing the work dir.  (--die-with-parent is for when ai can't do it.)
-        self.stop_process(self.bwrap)
+        stop_process(self.bwrap)
         with self.network_lock:
             self.network_ending = True
             slirp = self.slirp
-        self.stop_process(slirp)
+        stop_process(slirp)
         if self.network_thread:
             self.network_thread.join(timeout=5)
         if self.agent_pid:
@@ -1747,9 +1777,8 @@ class Session:
                 os.kill(self.agent_pid, signal.SIGTERM)
             except OSError:
                 pass
-        if self.watch:
-            self.stop_process(self.watch)
-            self.watch_reader.join(timeout=5)
+        if self.monitor:
+            self.monitor.stop()
         if self.events_writer is not None:
             # Without ai's end, the reader shows what is left in the pipe,
             # then sees its end: the hooks went with the sandbox.  Unless
@@ -1759,14 +1788,8 @@ class Session:
             self.events_reader.join(timeout=2)
 
     def write_reports(self):
-        cfg, work = self.cfg, self.work
-        links, triggers = [], []
-        if self.symlinks_before is not None and self.triggers_before is not None:
-            links = sorted((f"{rel_to_pwd(f)} → {safe(target)}" for f, target in
-                            work.outside_symlinks() - self.symlinks_before), key=os.fsencode)
-            new = host_triggers(cfg, work.path) - self.triggers_before
-            triggers = [safe(p) for p in sorted({p for p, _ in new} - work.protected,
-                                                key=os.fsencode)]
+        cfg = self.cfg
+        links, triggers = self.monitor.changes() if self.monitor else ([], [])
         # The changes to the agent's home: all of them on the terminal, only
         # those that can run code or steer the agent in the log.
         home_all = home_warn = ""
