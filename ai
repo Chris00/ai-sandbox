@@ -1570,6 +1570,128 @@ class Session:
                 except OSError:
                     pass
 
+    # --- Running --------------------------------------------------------
+
+    def start_ssh_agent(self):
+        """A private agent holding only the AI's key; it ends with ai."""
+        cfg = self.cfg
+        sock = f"{self.tmp}/agent.sock"
+        out = capture(["ssh-agent", "-s", "-a", sock]) or ""
+        match = re.search(r"^SSH_AGENT_PID=([0-9]+);", out, re.M)
+        if not match:
+            die("--ssh: could not start ssh-agent.")
+        self.agent_pid = int(match[1])
+        hosts = [word for h in cfg.AI_SSH_HOSTS for word in ("-h", h)]
+        try:
+            with open("/dev/tty", "rb") as tty:
+                failed = subprocess.run(["ssh-add", "-q", *hosts, cfg.AI_SSH_KEY], stdin=tty,
+                                        env=dict(os.environ, SSH_AUTH_SOCK=sock)).returncode
+        except OSError:
+            failed = True
+        if failed:
+            die(f"--ssh: could not load {cfg.AI_SSH_KEY}.")
+
+
+    def run(self):
+        """Set up the sandbox and run it; the status of the session."""
+        cfg, work, home = self.cfg, self.work, os.environ["HOME"]
+        self.tmp = tempfile.mkdtemp(prefix="ai.")
+        write_host_files(self.tmp)
+        os.mkfifo(f"{self.tmp}/notify")
+        # The block pipe is opened read-write: read-only would wait for a writer.
+        # ai and bwrap sharing it, it never sees an end of file, which would
+        # release the sandbox.
+        os.mkfifo(f"{self.tmp}/block")
+        block = os.open(f"{self.tmp}/block", os.O_RDWR)
+        try:
+            seccomp_fd = seccomp_filter()
+        except Exception:
+            die("Could not build the seccomp filter.")
+        if self.ssh:
+            self.start_ssh_agent()
+
+        # home_watch is for the report at exit on the agent's home: in a
+        # project, its whole layer (its changes); otherwise, the HOME_TRIGGERS
+        # of the base home.
+        if work:
+            layer = f"{work.project}/home"
+            # The base home read-only, under the project's own changes.  The
+            # work directory must be on the same file system as the changes.
+            os.makedirs(layer, exist_ok=True)
+            os.makedirs(f"{layer}.work", exist_ok=True)
+            home_args = ["--overlay-src", cfg.AIHOME, "--overlay", layer, f"{layer}.work", home]
+            self.home_watch = (layer,)
+        else:
+            home_args = ["--bind", f"{cfg.AIHOME}/", f"{home}/"]
+            self.home_watch = (cfg.AIHOME, cfg.HOME_TRIGGERS)
+        args = sandbox_args(self, home_args)
+
+        if work:
+            args += [
+                "--bind", work.path, work.mount,
+                "--chdir", work.mount,
+                # For the files of the base home, shared by all sessions, to tell
+                # a project session (e.g. in .bashrc: [ -n "$AI_PROJECT" ]).
+                "--setenv", "AI_PROJECT", work.mount,
+            ]
+            # The binds that protect parts of the work dir.  The read-only
+            # patterns first: a read-only bind of a directory would otherwise
+            # cover the clones and private copies mounted inside it, and expose
+            # what they hide.
+            protections = []
+            if self.read_only:
+                protect_read_only(cfg, work, self.read_only, protections)
+            protect_repos(work, protections)
+            protect_tool_files(cfg, work, protections)
+            args += pin_ancestors(work, protections) + protections
+            confirm_warnings(work)
+            warn_about_pycache(cfg, work)
+            # Snapshots for the checks at exit, taken after protect_repos, whose
+            # changes to the repos' config must not be reported.
+            self.symlinks_before = work.outside_symlinks()
+            self.triggers_before = host_triggers(cfg, work.path)
+            # Report new tool files as they appear, not only at exit.
+            if shutil.which("inotifywait"):
+                self.start_watch()
+                if not shutil.which("notify-send"):
+                    warn("notify-send is missing: new tool files are only logged "
+                         "(e.g. 'apt install libnotify-bin').")
+            else:
+                warn("inotifywait is missing: new tool files are only reported at exit "
+                     "(e.g. 'apt install inotify-tools').")
+        else:
+            # No work directory, e.g. to install packages or AI tools in $HOME.
+            warn("No work directory: the sandbox starts in the agent's home (-w to work here).")
+            args += ["--chdir", home]
+
+        # Allocate a pseudo-terminal for bash (so one has job control with
+        # Ctrl-Z, fg, bg):
+        cmd = self.cmd or ["script", "-qc", "bash -i", "/dev/null"]
+
+        self.start_agent_events()
+
+        self.home_before = home_snapshot(*self.home_watch)
+
+        # Your environment variables, as --setenv arguments that bwrap reads
+        # from a file in memory, to keep them off its command line.
+        env_fd = os.memfd_create("env")
+        for entry in cfg.AI_ENV + (cfg.AI_PROJECT_ENV if work else []):
+            name, _, value = entry.partition("=")
+            os.write(env_fd, os.fsencode(f"--setenv\0{name}\0{value}\0"))
+        os.lseek(env_fd, 0, os.SEEK_SET)
+
+        info_r, info_w = os.pipe()
+        # By this thread, for good: --die-with-parent is about the thread that
+        # started it, which would otherwise take the sandbox with it at its end.
+        self.bwrap = subprocess.Popen(
+            [cfg.BWRAP, "--info-fd", str(info_w), "--block-fd", str(block),
+             "--seccomp", str(seccomp_fd), *args, "--args", str(env_fd), *cmd],
+            pass_fds=(info_w, block, seccomp_fd, env_fd))
+        os.close(info_w)
+        self.network_thread = background(self.setup_network, info_r, block)
+        status = self.bwrap.wait()
+        return 128 - status if status < 0 else status
+
     # --- The end --------------------------------------------------------
 
     def report(self, links, triggers: list[str], home_summary: str) -> str:
@@ -1826,26 +1948,6 @@ def sandbox_args(session, home_args):
     return args
 
 
-def start_ssh_agent(session):
-    """A private agent holding only the AI's key; it ends with ai."""
-    cfg = session.cfg
-    sock = f"{session.tmp}/agent.sock"
-    out = capture(["ssh-agent", "-s", "-a", sock]) or ""
-    match = re.search(r"^SSH_AGENT_PID=([0-9]+);", out, re.M)
-    if not match:
-        die("--ssh: could not start ssh-agent.")
-    session.agent_pid = int(match[1])
-    hosts = [word for h in cfg.AI_SSH_HOSTS for word in ("-h", h)]
-    try:
-        with open("/dev/tty", "rb") as tty:
-            failed = subprocess.run(["ssh-add", "-q", *hosts, cfg.AI_SSH_KEY], stdin=tty,
-                                    env=dict(os.environ, SSH_AUTH_SOCK=sock)).returncode
-    except OSError:
-        failed = True
-    if failed:
-        die(f"--ssh: could not load {cfg.AI_SSH_KEY}.")
-
-
 def write_host_files(tmp):
     def write(name, text):
         with open(f"{tmp}/{name}", "w", **ENCODING) as f:
@@ -1857,107 +1959,6 @@ def write_host_files(tmp):
         entry = capture(["getent", name, str(key)])
         write(name, f"{entry}\n" if entry else "")
     write("nsswitch.conf", "passwd: files\ngroup: files\nhosts: files dns\n")
-
-
-def run_session(session):
-    """Set up the sandbox and run it; the status of the session."""
-    cfg, work, home = session.cfg, session.work, os.environ["HOME"]
-    session.tmp = tempfile.mkdtemp(prefix="ai.")
-    write_host_files(session.tmp)
-    os.mkfifo(f"{session.tmp}/notify")
-    # The block pipe is opened read-write: read-only would wait for a writer.
-    # ai and bwrap sharing it, it never sees an end of file, which would
-    # release the sandbox.
-    os.mkfifo(f"{session.tmp}/block")
-    block = os.open(f"{session.tmp}/block", os.O_RDWR)
-    try:
-        seccomp_fd = seccomp_filter()
-    except Exception:
-        die("Could not build the seccomp filter.")
-    if session.ssh:
-        start_ssh_agent(session)
-
-    # home_watch is for the report at exit on the agent's home: in a
-    # project, its whole layer (its changes); otherwise, the HOME_TRIGGERS
-    # of the base home.
-    if work:
-        layer = f"{work.project}/home"
-        # The base home read-only, under the project's own changes.  The
-        # work directory must be on the same file system as the changes.
-        os.makedirs(layer, exist_ok=True)
-        os.makedirs(f"{layer}.work", exist_ok=True)
-        home_args = ["--overlay-src", cfg.AIHOME, "--overlay", layer, f"{layer}.work", home]
-        session.home_watch = (layer,)
-    else:
-        home_args = ["--bind", f"{cfg.AIHOME}/", f"{home}/"]
-        session.home_watch = (cfg.AIHOME, cfg.HOME_TRIGGERS)
-    args = sandbox_args(session, home_args)
-
-    if work:
-        args += [
-            "--bind", work.path, work.mount,
-            "--chdir", work.mount,
-            # For the files of the base home, shared by all sessions, to tell
-            # a project session (e.g. in .bashrc: [ -n "$AI_PROJECT" ]).
-            "--setenv", "AI_PROJECT", work.mount,
-        ]
-        # The binds that protect parts of the work dir.  The read-only
-        # patterns first: a read-only bind of a directory would otherwise
-        # cover the clones and private copies mounted inside it, and expose
-        # what they hide.
-        protections = []
-        if session.read_only:
-            protect_read_only(cfg, work, session.read_only, protections)
-        protect_repos(work, protections)
-        protect_tool_files(cfg, work, protections)
-        args += pin_ancestors(work, protections) + protections
-        confirm_warnings(work)
-        warn_about_pycache(cfg, work)
-        # Snapshots for the checks at exit, taken after protect_repos, whose
-        # changes to the repos' config must not be reported.
-        session.symlinks_before = work.outside_symlinks()
-        session.triggers_before = host_triggers(cfg, work.path)
-        # Report new tool files as they appear, not only at exit.
-        if shutil.which("inotifywait"):
-            session.start_watch()
-            if not shutil.which("notify-send"):
-                warn("notify-send is missing: new tool files are only logged "
-                     "(e.g. 'apt install libnotify-bin').")
-        else:
-            warn("inotifywait is missing: new tool files are only reported at exit "
-                 "(e.g. 'apt install inotify-tools').")
-    else:
-        # No work directory, e.g. to install packages or AI tools in $HOME.
-        warn("No work directory: the sandbox starts in the agent's home (-w to work here).")
-        args += ["--chdir", home]
-
-    # Allocate a pseudo-terminal for bash (so one has job control with
-    # Ctrl-Z, fg, bg):
-    cmd = session.cmd or ["script", "-qc", "bash -i", "/dev/null"]
-
-    session.start_agent_events()
-
-    session.home_before = home_snapshot(*session.home_watch)
-
-    # Your environment variables, as --setenv arguments that bwrap reads
-    # from a file in memory, to keep them off its command line.
-    env_fd = os.memfd_create("env")
-    for entry in cfg.AI_ENV + (cfg.AI_PROJECT_ENV if work else []):
-        name, _, value = entry.partition("=")
-        os.write(env_fd, os.fsencode(f"--setenv\0{name}\0{value}\0"))
-    os.lseek(env_fd, 0, os.SEEK_SET)
-
-    info_r, info_w = os.pipe()
-    # By this thread, for good: --die-with-parent is about the thread that
-    # started it, which would otherwise take the sandbox with it at its end.
-    session.bwrap = subprocess.Popen(
-        [cfg.BWRAP, "--info-fd", str(info_w), "--block-fd", str(block),
-         "--seccomp", str(seccomp_fd), *args, "--args", str(env_fd), *cmd],
-        pass_fds=(info_w, block, seccomp_fd, env_fd))
-    os.close(info_w)
-    session.network_thread = background(session.setup_network, info_r, block)
-    status = session.bwrap.wait()
-    return 128 - status if status < 0 else status
 
 
 # --- Commands on projects -----------------------------------------------
@@ -2426,7 +2427,7 @@ def main(argv):
 
     session = Session(cfg, nft, opts.ssh, opts.read_only, opts.cmd, work=work)
     try:
-        return run_session(session)
+        return session.run()
     finally:
         session.cleanup()
 
